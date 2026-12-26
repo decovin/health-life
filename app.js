@@ -313,6 +313,8 @@ const workoutNameSaveTimers = {};
 let editingExerciseId = "";
 let selectedDate = today;
 let currentWorkoutId = activeProfile ? localStorage.getItem(localKeys.workout(profileId)) || activeProfile.defaultWorkout : "treino-e";
+let profileSyncController = null;
+let profileSyncTask = Promise.resolve();
 
 function parseTarget(target) {
   const match = target.match(/^(\d+)x(.+)$/i);
@@ -421,7 +423,8 @@ async function init() {
   bindPlanEditor();
   window.addEventListener("resize", () => resizeNotesFields(document));
   bindProfileSelection();
-  window.addEventListener("focus", refreshWorkoutPlansFromRemote);
+  window.addEventListener("focus", () => startProfileSync());
+  window.addEventListener("online", () => startProfileSync());
 
   if (!activeProfile) {
     showProfileSelector();
@@ -512,6 +515,7 @@ function bindProfileSelection() {
 }
 
 async function activateProfile(profileKey) {
+  profileSyncController?.abort();
   expandedCharts.clear();
   activeProfile = profiles[profileKey] || profiles.vinicius;
   activeProfileId = activeProfile.id;
@@ -523,17 +527,17 @@ async function activateProfile(profileKey) {
   await loadActiveProfile();
 }
 
-async function loadActiveProfile() {
-  setSyncStatus("Carregando");
-  await loadWorkoutPlans();
+async function loadActiveProfile({ sync = true } = {}) {
+  // Render the device's saved data before starting any network requests.
+  await loadWorkoutPlans(false);
   const [notes, , workoutId, checks, dailyLogs, latestWeights, completions] = await Promise.all([
-    loadNotes(),
-    loadCustomNames(),
-    loadWorkoutForDate(selectedDate),
-    loadChecks(selectedDate),
-    loadDailyLogs(selectedDate),
-    loadLatestWeights(),
-    loadWorkoutCompletions()
+    loadNotes(false),
+    loadCustomNames(false),
+    loadWorkoutForDate(selectedDate, false),
+    loadChecks(selectedDate, false),
+    loadDailyLogs(selectedDate, false),
+    loadLatestWeights(false),
+    loadWorkoutCompletions(false)
   ]);
   notesCache = notes;
   currentWorkoutId = workoutId;
@@ -558,7 +562,97 @@ async function loadActiveProfile() {
   renderWorkout(currentWorkoutId);
   renderFiles();
   renderSettings();
-  setSyncStatus(supabaseClient ? "Supabase" : "Local");
+  setSyncStatus("Local");
+  // Use a task so the caller can show the screen before synchronization starts.
+  if (sync) setTimeout(() => startProfileSync(), 0);
+}
+
+function profileStorageSnapshot(id) {
+  return JSON.stringify(Object.keys(localStorage).filter((key) => key.startsWith(`fitness:${id}:`))
+    .sort().map((key) => [key, localStorage.getItem(key)]));
+}
+
+function startProfileSync() {
+  if (!supabaseClient || !activeProfile || planEditorDraft) return profileSyncTask;
+  profileSyncController?.abort();
+  profileSyncController = new AbortController();
+  profileSyncTask = syncActiveProfile(profileSyncController);
+  return profileSyncTask;
+}
+
+async function syncActiveProfile(controller, timeoutMs = 8000) {
+  const id = profileId;
+  const date = selectedDate;
+  const storageBefore = profileStorageSnapshot(id);
+  const isCurrent = () => profileSyncController === controller && !controller.signal.aborted && activeProfile?.id === id && selectedDate === date;
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const read = async (query) => {
+    const { data, error } = await query.abortSignal(controller.signal);
+    if (error) throw error;
+    return data;
+  };
+  setSyncStatus("Local (sincronizando…)");
+  try {
+    // Settings are fetched once. History pagination is kept off the opening path.
+    const [settings, notes, workout, checks, logs] = await Promise.all([
+      read(supabaseClient.from("profile_settings").select("workout_names, exercise_names, workout_plans").eq("profile_id", id).maybeSingle()),
+      read(supabaseClient.from("workout_exercise_notes").select("exercise_id, weight, machine, notes").eq("profile_id", id)),
+      read(supabaseClient.from("daily_workouts").select("workout_id").eq("profile_id", id).eq("workout_date", date).maybeSingle()),
+      fetchAllProfileRows("daily_checks", "check_date,item_id,completed", "check_date", id, controller.signal),
+      fetchAllProfileRows("daily_exercise_logs", "log_date,exercise_id,weight", "log_date", id, controller.signal)
+    ]);
+    if (!isCurrent()) return;
+    // An edit made while a request was in flight always wins over that response.
+    if (planEditorDraft || profileStorageSnapshot(id) !== storageBefore || document.activeElement?.matches?.("input, textarea, select")) {
+      setSyncStatus("Local (atualização adiada)");
+      return;
+    }
+    const saved = JSON.parse(localStorage.getItem(localKeys.workoutPlans(id)) || "null");
+    const remotePlans = settings?.workout_plans || settings?.workout_names?.__workout_plans;
+    if (Array.isArray(remotePlans?.plans) && (!saved?.updatedAt || remotePlans.updatedAt >= saved.updatedAt)) {
+      localStorage.setItem(localKeys.workoutPlans(id), JSON.stringify(remotePlans));
+    } else if (hasLocalWorkoutCustomization(saved) && !Array.isArray(remotePlans?.plans)) {
+      workoutPlansNeedBootstrapSync = true;
+    }
+    if (settings) {
+      const names = { ...(settings.workout_names || {}) };
+      delete names.__workout_plans;
+      localStorage.setItem(localKeys.customNames(id), JSON.stringify({ workouts: names, exercises: settings.exercise_names || {} }));
+    }
+    localStorage.setItem(localKeys.notes(id), JSON.stringify(Object.fromEntries(notes.map((item) => [item.exercise_id, item]))));
+    if (workout?.workout_id) localStorage.setItem(localKeys.workoutForDate(id, date), workout.workout_id);
+    const checksByDate = {};
+    checks.forEach((item) => {
+      checksByDate[item.check_date] ||= JSON.parse(localStorage.getItem(localKeys.checks(id, item.check_date)) || "{}");
+      checksByDate[item.check_date][item.item_id] = item.completed;
+    });
+    Object.entries(checksByDate).forEach(([day, values]) => localStorage.setItem(localKeys.checks(id, day), JSON.stringify(values)));
+    const logsByDate = {};
+    logs.forEach((item) => {
+      logsByDate[item.log_date] ||= JSON.parse(localStorage.getItem(`${dailyLogPrefix(id)}${item.log_date}`) || "{}");
+      logsByDate[item.log_date][item.exercise_id] = { ...logsByDate[item.log_date][item.exercise_id], weight: item.weight || "" };
+    });
+    Object.entries(logsByDate).forEach(([day, values]) => localStorage.setItem(`${dailyLogPrefix(id)}${day}`, JSON.stringify(values)));
+    const viewedPlan = viewedWorkoutPlanId;
+    const viewedWorkout = currentWorkoutId;
+    await loadActiveProfile({ sync: false });
+    // A background refresh must not move the user to a different workout.
+    if (workoutPlans.some((plan) => plan.id === viewedPlan && (!plan.deletedAt || workoutSessions[date]?.[viewedWorkout]))) {
+      applyViewedPlan(viewedPlan);
+      if (workouts.some((item) => item.id === viewedWorkout)) currentWorkoutId = viewedWorkout;
+      restoreSession(currentWorkoutId);
+      renderWorkoutPlanSelector(); renderWorkoutSelector(); renderWorkout(currentWorkoutId); renderMeals();
+    }
+    if (isCurrent()) setSyncStatus("Supabase");
+  } catch (error) {
+    if (profileSyncController === controller && activeProfile?.id === id) {
+      setSyncStatus("Local (sem conexão com o Supabase)");
+      console.warn("Não foi possível atualizar o perfil; os dados locais foram preservados.", error);
+    }
+    controller.abort();
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 function applyQuickEditsToWorkoutPlans() {
@@ -580,6 +674,7 @@ function showProfileSelector() {
 }
 
 function resetToProfileSelector() {
+  profileSyncController?.abort();
   localStorage.removeItem(localKeys.activeProfile);
   activeProfileId = "";
   activeProfile = null;
@@ -649,7 +744,7 @@ function applyViewedPlan(planId) {
   if (!workouts.some((workout) => workout.id === currentWorkoutId)) currentWorkoutId = workouts[0]?.id || "";
 }
 
-async function loadWorkoutPlans() {
+async function loadWorkoutPlans(remote = true) {
   let saved = null;
   try {
     saved = JSON.parse(localStorage.getItem(localKeys.workoutPlans(profileId)) || "null");
@@ -659,7 +754,7 @@ async function loadWorkoutPlans() {
     saved = null;
   }
 
-  if (supabaseClient) {
+  if (remote && supabaseClient) {
     const { data, error } = await supabaseClient
       .from("profile_settings")
       .select("workout_names, workout_plans")
@@ -690,8 +785,8 @@ async function loadWorkoutPlans() {
     workoutPlans = [initialPlan];
     workoutSessions = {};
     activeWorkoutPlanId = initialPlan.id;
-    workoutPlansUpdatedAt = new Date().toISOString();
-    persistWorkoutPlans(false);
+    // Defaults are not a newer user edit than a saved program on another device.
+    workoutPlansUpdatedAt = "";
   }
   viewedWorkoutPlanId = activeWorkoutPlanId;
   applyViewedPlan(viewedWorkoutPlanId);
@@ -700,7 +795,7 @@ async function loadWorkoutPlans() {
     plans: workoutPlans,
     schemaVersion: 2,
     sessions: workoutSessions,
-    updatedAt: workoutPlansUpdatedAt || new Date().toISOString()
+    updatedAt: workoutPlansUpdatedAt
   }));
 }
 
@@ -1615,12 +1710,12 @@ async function toggleWorkoutComplete(workoutId) {
   }));
 }
 
-async function loadCustomNames() {
+async function loadCustomNames(remote = true) {
   const local = JSON.parse(localStorage.getItem(localKeys.customNames(profileId)) || "{}");
   customWorkoutNames = local.workouts || {};
   customExerciseNames = local.exercises || {};
 
-  if (!supabaseClient) return;
+  if (!remote || !supabaseClient) return;
   const { data, error } = await supabaseClient
     .from("profile_settings")
     .select("workout_names, exercise_names")
@@ -1717,9 +1812,9 @@ async function saveExerciseName(exerciseId, value) {
   renderWorkout(currentWorkoutId);
 }
 
-async function loadNotes() {
+async function loadNotes(remote = true) {
   const local = JSON.parse(localStorage.getItem(localKeys.notes(profileId)) || "{}");
-  if (!supabaseClient) return local;
+  if (!remote || !supabaseClient) return local;
   const { data, error } = await supabaseClient
     .from("workout_exercise_notes")
     .select("exercise_id, weight, machine, notes")
@@ -1728,9 +1823,9 @@ async function loadNotes() {
   return Object.fromEntries(data.map((item) => [item.exercise_id, item]));
 }
 
-async function loadChecks(date = selectedDate) {
+async function loadChecks(date = selectedDate, remote = true) {
   const local = JSON.parse(localStorage.getItem(localKeys.checks(profileId, date)) || "{}");
-  if (!supabaseClient) return local;
+  if (!remote || !supabaseClient) return local;
   const { data, error } = await supabaseClient
     .from("daily_checks")
     .select("item_id, completed")
@@ -1740,7 +1835,7 @@ async function loadChecks(date = selectedDate) {
   return Object.fromEntries(data.map((item) => [item.item_id, item.completed]));
 }
 
-async function loadWorkoutCompletions() {
+async function loadWorkoutCompletions(remote = true) {
   const checksByDate = {};
   const completionPrefix = getWorkoutCompletionKey("");
   Object.entries(workoutSessions).forEach(([date, sessions]) => {
@@ -1750,7 +1845,7 @@ async function loadWorkoutCompletions() {
     const date = key.replace(getLocalChecksPrefix(), "");
     checksByDate[date] = { ...checksByDate[date], ...JSON.parse(localStorage.getItem(key) || "{}") };
   });
-  if (supabaseClient) {
+  if (remote && supabaseClient) {
     try {
       const data = await fetchAllProfileRows("daily_checks", "check_date,item_id,completed", "check_date");
       data.forEach((item) => {
@@ -1770,9 +1865,9 @@ async function loadWorkoutCompletions() {
   return latest;
 }
 
-async function loadWorkoutForDate(date = selectedDate) {
+async function loadWorkoutForDate(date = selectedDate, remote = true) {
   const fallback = localStorage.getItem(localKeys.workoutForDate(profileId, date)) || localStorage.getItem(localKeys.workout(profileId)) || activeProfile?.defaultWorkout || "treino-e";
-  if (!supabaseClient) return fallback;
+  if (!remote || !supabaseClient) return fallback;
   const { data, error } = await supabaseClient
     .from("daily_workouts")
     .select("workout_id")
@@ -1783,9 +1878,9 @@ async function loadWorkoutForDate(date = selectedDate) {
   return data.workout_id;
 }
 
-async function loadDailyLogs(date = selectedDate) {
+async function loadDailyLogs(date = selectedDate, remote = true) {
   const local = JSON.parse(localStorage.getItem(`${dailyLogPrefix(profileId)}${date}`) || "{}");
-  if (!supabaseClient) return local;
+  if (!remote || !supabaseClient) return local;
   const { data, error } = await supabaseClient
     .from("daily_exercise_logs")
     .select("exercise_id, weight")
@@ -1795,7 +1890,7 @@ async function loadDailyLogs(date = selectedDate) {
   return Object.fromEntries(data.map((item) => [item.exercise_id, { weight: item.weight || "" }]));
 }
 
-async function loadLatestWeights() {
+async function loadLatestWeights(remote = true) {
   const latest = {};
 
   Object.keys(localStorage)
@@ -1811,7 +1906,7 @@ async function loadLatestWeights() {
       });
     });
 
-  if (!supabaseClient) return latest;
+  if (!remote || !supabaseClient) return latest;
 
   const { data, error } = await supabaseClient
     .from("daily_exercise_logs")
@@ -2376,10 +2471,12 @@ async function syncProfileSettings(payload) {
   return task;
 }
 
-async function fetchAllProfileRows(table, columns, orderColumn) {
+async function fetchAllProfileRows(table, columns, orderColumn, id = profileId, signal = null) {
   const rows = [];
   for (let offset = 0; ; offset += 1000) {
-    const { data, error } = await supabaseClient.from(table).select(columns).eq("profile_id", profileId).order(orderColumn).order(table === "daily_checks" ? "item_id" : "exercise_id").range(offset, offset + 999);
+    let query = supabaseClient.from(table).select(columns).eq("profile_id", id).order(orderColumn).order(table === "daily_checks" ? "item_id" : "exercise_id").range(offset, offset + 999);
+    if (signal) query = query.abortSignal(signal);
+    const { data, error } = await query;
     if (error) throw new Error("Não foi possível consultar todo o histórico. Tente novamente quando houver conexão.");
     rows.push(...data);
     if (data.length < 1000) return rows;

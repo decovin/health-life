@@ -18,7 +18,7 @@ function environment(storage = {}, options = {}) {
   const context = vm.createContext({ localStorage, location: { hostname: options.hostname || 'localhost', search: '' },
     window: { location: { search: '', pathname: '/' }, FITNESS_CONFIG: { SUPABASE_URL: 'https://example.supabase.co', SUPABASE_ANON_KEY: 'test' }, supabase: { createClient() { if (options.client) return options.client; throw Error('Production client must not be created locally'); } } },
     document: { getElementById(id) { if (!elements.has(id)) elements.set(id, element()); return elements.get(id); }, querySelectorAll: () => [], querySelector: () => null, body: element() },
-    URL, URLSearchParams, console, structuredClone, setTimeout, clearTimeout, requestAnimationFrame() {}, confirm: () => true, alert(message) { throw Error(message); }, crypto: { randomUUID: () => 'new-id' }
+    URL, URLSearchParams, AbortController, console, structuredClone, setTimeout, clearTimeout, requestAnimationFrame() {}, confirm: () => true, alert(message) { throw Error(message); }, crypto: { randomUUID: () => 'new-id' }
   });
   return { run: (code) => vm.runInContext(code, context), storage: localStorage, elements };
 }
@@ -336,4 +336,128 @@ test('the day selector has no quick-add button while program editing stays avail
   const env=setup();env.run('renderWorkoutSelector()');
   assert.doesNotMatch(env.elements.get('trainingWorkoutButtons').innerHTML,/data-quick-add-section|Adicionar treino|workout-segment-add/);
   assert.match(env.elements.get('trainingWorkoutButtons').innerHTML,/data-workout-button/);
+});
+
+function profileSyncFixture({ offline = false, paused = false, storage = {} } = {}) {
+  let release;
+  const gate = paused ? new Promise((resolve) => { release = resolve; }) : Promise.resolve();
+  const calls = [];
+  const data = {
+    profile_settings: { workout_plans: { schemaVersion: 2, activePlanId: 'remote', updatedAt: '2026-10-20T12:00:00Z', sessions: {},
+      plans: [{ id: 'remote', name: 'Programa do banco', workouts: [{ id: 'remote-a', short: 'A', label: 'Pernas', exercises: [{ id: 'e1', name: 'Leg press', target: '3x12' }] }] }] },
+      workout_names: {}, exercise_names: {} },
+    workout_exercise_notes: [{ exercise_id: 'e1', machine: '9', weight: '42', notes: 'Banco 2' }],
+    daily_workouts: { workout_id: 'remote-a' },
+    daily_checks: [{ check_date: '2026-10-20', item_id: 'e1', completed: true }],
+    daily_exercise_logs: [{ log_date: '2026-10-20', exercise_id: 'e1', weight: '42' }]
+  };
+  const client = { from(table) {
+    let signal, start = 0, end = 999;
+    const filters = {};
+    const query = { select() { return query; }, eq(key, value) { filters[key] = value; return query; }, order() { return query; },
+      range(a, b) { start = a; end = b; return query; }, maybeSingle() { return query; }, abortSignal(value) { signal = value; return query; },
+      async then(resolve, reject) {
+        calls.push({ table, filters: { ...filters } });
+        let abort;
+        try {
+          await Promise.race([gate, new Promise((_, fail) => {
+            abort = () => fail(Error('aborted'));
+            if (signal?.aborted) abort(); else signal?.addEventListener('abort', abort, { once: true });
+          })]);
+          const result = offline ? { data: null, error: { message: 'offline' } } : { data: Array.isArray(data[table]) ? data[table].slice(start, end + 1) : data[table], error: null };
+          return resolve(result);
+        } catch (error) { return reject(error); }
+        finally { signal?.removeEventListener('abort', abort); }
+      }
+    };
+    return query;
+  } };
+  const env = environment(storage, { hostname: 'production.example', client });
+  env.run(source);
+  env.run(`activeProfile=profiles.vinicius;profileId='vinicius';selectedDate='2026-10-20';`);
+  return { ...env, calls, data, release };
+}
+
+test('opening a profile renders locally before any stalled remote query completes', { timeout: 1500 }, async () => {
+  const env = profileSyncFixture({ paused: true });
+  await env.run('activateProfile("vinicius")');
+  assert.ok(env.elements.get('exerciseList').innerHTML.length > 0);
+  assert.equal(env.calls.length, 0);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(env.calls.length, 5);
+  assert.match(env.elements.get('syncStatus').textContent, /sincronizando/);
+  env.run('resetToProfileSelector()');
+  await env.run('profileSyncTask');
+});
+
+test('background sync hydrates remote programs and caches notes and history for offline reopening', async () => {
+  const env = profileSyncFixture();
+  await env.run('loadActiveProfile({sync:false})');
+  await env.run('startProfileSync()');
+  assert.equal(env.run('workoutPlans[0].name'), 'Programa do banco');
+  assert.equal(env.run('notesCache.e1.machine'), '9');
+  assert.equal(env.run('dailyLogsCache.e1.weight'), '42');
+  assert.equal(env.run('checksCache.e1'), true);
+  assert.equal(env.elements.get('syncStatus').textContent, 'Supabase');
+  assert.equal(env.calls.filter((call) => call.table === 'profile_settings').length, 1);
+  const reopened = environment({ ...env.storage }); reopened.run(source);
+  reopened.run(`activeProfile=profiles.vinicius;profileId='vinicius';selectedDate='2026-10-20';`);
+  await reopened.run('loadActiveProfile({sync:false})');
+  assert.equal(reopened.run('workoutPlans[0].name'), 'Programa do banco');
+  assert.equal(reopened.run('dailyLogsCache.e1.weight'), '42');
+  assert.equal(reopened.run('notesCache.e1.machine'), '9');
+});
+
+test('offline queries preserve local data and report the actual connection state', async () => {
+  const env = profileSyncFixture({ offline: true, storage: { 'fitness:vinicius:workout-notes': JSON.stringify({ e1: { machine: '21' } }) } });
+  await env.run('loadActiveProfile({sync:false})');
+  const saved = env.run('profileStorageSnapshot(profileId)');
+  await env.run('startProfileSync()');
+  assert.equal(env.run('profileStorageSnapshot(profileId)'), saved);
+  assert.equal(env.run('notesCache.e1.machine'), '21');
+  assert.match(env.elements.get('syncStatus').textContent, /sem conexão/);
+});
+
+test('a stalled sync is aborted at its deadline without blocking the local profile', async () => {
+  const env = profileSyncFixture({ paused: true });
+  await env.run('loadActiveProfile({sync:false})');
+  await env.run('profileSyncController = new AbortController(); syncActiveProfile(profileSyncController, 10)');
+  assert.equal(env.run('profileSyncController.signal.aborted'), true);
+  assert.ok(env.elements.get('exerciseList').innerHTML.length > 0);
+  assert.match(env.elements.get('syncStatus').textContent, /sem conexão/);
+});
+
+test('a response received after a local edit cannot overwrite that edit', async () => {
+  const env = profileSyncFixture({ paused: true });
+  await env.run('loadActiveProfile({sync:false})');
+  const sync = env.run('startProfileSync()');
+  env.run(`notesCache.e1={machine:'77'};localStorage.setItem(localKeys.notes(profileId),JSON.stringify(notesCache));`);
+  env.release(); await sync;
+  assert.equal(env.run('notesCache.e1.machine'), '77');
+  assert.equal(JSON.parse(env.storage['fitness:vinicius:workout-notes']).e1.machine, '77');
+  assert.match(env.elements.get('syncStatus').textContent, /adiada/);
+});
+
+test('a late response for another profile or date is discarded', async () => {
+  for (const change of [`profileId='leticia';activeProfile=profiles.leticia;`, `selectedDate='2026-10-21';`]) {
+    const env = profileSyncFixture({ paused: true });
+    await env.run('loadActiveProfile({sync:false})');
+    const saved = env.run('profileStorageSnapshot("vinicius")');
+    const sync = env.run('startProfileSync()');
+    env.run(change); env.release(); await sync;
+    assert.equal(env.run('profileStorageSnapshot("vinicius")'), saved);
+    assert.equal(env.storage['fitness:leticia:workout-notes'], undefined);
+  }
+});
+
+test('background sync does not move the user from the workout selected while loading', async () => {
+  const env = profileSyncFixture({ paused: true });
+  await env.run('loadActiveProfile({sync:false})');
+  // A remote program from a previous visit is already cached on this device.
+  env.storage['fitness:vinicius:workout-plans'] = JSON.stringify(env.data.profile_settings.workout_plans);
+  await env.run('loadActiveProfile({sync:false})');
+  const sync = env.run('startProfileSync()');
+  env.data.daily_workouts.workout_id = 'other';
+  env.release(); await sync;
+  assert.equal(env.run('currentWorkoutId'), 'remote-a');
 });

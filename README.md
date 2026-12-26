@@ -79,3 +79,16 @@ Com Node.js disponível, execute `npm test`. A suíte usa armazenamento e
 Supabase simulados, sem chamadas ao banco real. A prévia também foi verificada
 no navegador para carga, expansão de gráfico, data retroativa, exclusão,
 consulta do histórico e persistência da ordem.
+
+## Abertura e sincronização do perfil
+
+O perfil abre primeiro com os programas, cargas, observações e marcações já
+salvos no dispositivo. A atualização pelo Supabase acontece em segundo plano,
+com limite de oito segundos, e é tentada novamente ao voltar ao app ou recuperar
+a conexão. Sem resposta, o indicador informa que o app está usando dados locais.
+Uma resposta atrasada é descartada se o perfil ou a data mudar, se houver edição
+local durante a consulta ou se o editor estiver aberto. O app não reativa um
+projeto pausado automaticamente; a reativação é feita no painel do Supabase.
+
+Os testes também cobrem abertura com rede travada, timeout, recuperação do cache,
+isolamento de perfis e proteção das edições feitas durante a sincronização.
